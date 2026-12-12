@@ -923,6 +923,21 @@ Dictionary Terrain3DData::stream_update(const Vector3 &p_local_position, const i
 	Vector2i focus = get_region_location(p_local_position);
 	int loaded = 0, unloaded = 0, requested = 0;
 
+	// 0. Unload far regions first so room exists for arrivals (budgeted: each is up to one layer upload)
+	TypedArray<Vector2i> far;
+	for (const Vector2i &loc : _region_locations) {
+		if (Math::max(Math::abs(loc.x - focus.x), Math::abs(loc.y - focus.y)) > p_unload_radius) {
+			far.push_back(loc);
+		}
+	}
+	for (const Vector2i &loc : far) {
+		if (unloaded >= Math::max(p_max_uploads, 1)) {
+			break;
+		}
+		stream_remove_region(loc, false, true);
+		unloaded++;
+	}
+
 	// 1. Collect finished threaded loads
 	Array keys = _stream_inflight.keys();
 	for (const Vector2i &gloc : keys) {
@@ -937,8 +952,8 @@ Dictionary Terrain3DData::stream_update(const Vector3 &p_local_position, const i
 			_stream_available.erase(gloc);
 			continue;
 		}
-		if (loaded >= p_max_uploads) {
-			continue; // upload next call
+		if (loaded >= p_max_uploads || _region_locations.size() >= _stream_capacity) {
+			continue; // upload next call (budget spent or no free layer yet)
 		}
 		Ref<Terrain3DRegion> region = RLDR->load_threaded_get(path);
 		_stream_inflight.erase(gloc);
@@ -984,21 +999,6 @@ Dictionary Terrain3DData::stream_update(const Vector3 &p_local_position, const i
 				requested++;
 			}
 		}
-	}
-
-	// 3. Unload far regions (budgeted: each is up to one layer upload)
-	TypedArray<Vector2i> far;
-	for (const Vector2i &loc : _region_locations) {
-		if (Math::max(Math::abs(loc.x - focus.x), Math::abs(loc.y - focus.y)) > p_unload_radius) {
-			far.push_back(loc);
-		}
-	}
-	for (const Vector2i &loc : far) {
-		if (unloaded >= Math::max(p_max_uploads, 1)) {
-			break;
-		}
-		stream_remove_region(loc, false, true);
-		unloaded++;
 	}
 
 	stream_commit();
