@@ -2,7 +2,11 @@
 
 #include "terrain_3d_data.h"
 #include "godot_compat.h"
+#include <algorithm>
+#include <vector>
+
 #include "logger.h"
+#include "terrain_3d.h"
 
 ///////////////////////////
 // Private Functions
@@ -10,6 +14,16 @@
 
 void Terrain3DData::_clear() {
 	LOG(INFO, "Clearing data");
+	if (_streaming) {
+		LOG(WARN, "Clearing data: streaming mode is disabled. Call enable_streaming again");
+	}
+	_streaming = false;
+	_stream_capacity = 0;
+	_stream_origin = V2I_ZERO;
+	_stream_changed = false;
+	_stream_shifted = false;
+	_stream_dirty_locs.clear();
+	_stream_inflight.clear();
 	_region_map_dirty = true;
 	_region_map.clear();
 	_region_map.resize(REGION_MAP_SIZE * REGION_MAP_SIZE);
@@ -98,6 +112,10 @@ void Terrain3DData::initialize(Terrain3D *p_terrain) {
 }
 
 void Terrain3DData::set_region_locations(const TypedArray<Vector2i> &p_locations) {
+	if (_streaming) {
+		LOG(ERROR, "Cannot set region locations in streaming mode. Use stream_add_region / stream_remove_region");
+		return;
+	}
 	SET_IF_DIFF(_region_locations, p_locations);
 	LOG(INFO, "Setting _region_locations with array sized: ", p_locations.size());
 	_region_map_dirty = true;
@@ -151,6 +169,10 @@ void Terrain3DData::change_region_size(int p_new_size) {
 	}
 	if (p_new_size == _region_size) {
 		return;
+	}
+	if (_streaming) {
+		LOG(WARN, "Disabling streaming mode: changing region size");
+		disable_streaming();
 	}
 
 	// Get current region corners expressed in new region_size coordinates
@@ -272,6 +294,9 @@ Error Terrain3DData::add_region(const Ref<Terrain3DRegion> &p_region, const bool
 		LOG(ERROR, "Provided region is null. Returning");
 		return FAILED;
 	}
+	if (_streaming) {
+		return stream_add_region(p_region, p_update);
+	}
 	Vector2i region_loc = p_region->get_location();
 	LOG(INFO, "Adding region at location ", region_loc, ", update maps: ", p_update ? "yes" : "no");
 
@@ -340,6 +365,10 @@ void Terrain3DData::remove_region(const Ref<Terrain3DRegion> &p_region, const bo
 		return;
 	}
 
+	if (_streaming) {
+		stream_remove_region(p_region->get_location(), p_update, false);
+		return;
+	}
 	Vector2i region_loc = p_region->get_location();
 	int region_id = _region_locations.find(region_loc);
 	LOG(INFO, "Marking region ", region_loc, " for deletion. update_maps: ", p_update ? "yes" : "no");
@@ -360,6 +389,11 @@ void Terrain3DData::remove_region(const Ref<Terrain3DRegion> &p_region, const bo
 
 void Terrain3DData::save_directory(const String &p_dir) {
 	LOG(INFO, "Saving data files to ", p_dir);
+	if (_streaming) {
+		// File names must carry the global location, not the window-local one
+		stream_save_modified(p_dir);
+		return;
+	}
 	Array locations = _regions.keys();
 	for (const Vector2i &region_loc : locations) {
 		save_region(region_loc, p_dir, _terrain->get_save_16_bit(), _terrain->get_color_compress_mode());
@@ -508,6 +542,489 @@ TypedArray<Image> Terrain3DData::get_maps(const MapType p_map_type) const {
 	return TypedArray<Image>();
 }
 
+///////////////////////////
+// Streaming mode
+///////////////////////////
+// Normal mode rebuilds three Texture2DArrays (height, control, color) from every active region on each
+// add/remove: cost is O(total regions) and blocks the main thread for ~0.2-1.3 s with dozens of regions.
+// Streaming mode allocates the arrays ONCE with a fixed number of layers (capacity), and then:
+//  - add    uploads one layer
+//  - remove moves the last active region into the freed layer (one layer upload)
+//  - shift  rewrites only the 32x32 region map (floating origin; no texture upload)
+// Region locations are relative to a movable window; _stream_origin is the window's offset in the
+// infinite world grid, so a world is unbounded: regions beyond +-16 are addressed by global location.
+
+void Terrain3DData::_stream_prepare_region(const Ref<Terrain3DRegion> &p_region) {
+	p_region->sanitize_maps();
+	if (IS_EDITOR) {
+		p_region->clear_compressed_color_map();
+		p_region->check_compressed_color_map(_terrain->get_color_compress_mode());
+	} else {
+		const CompressMode mode = _terrain->get_color_compress_mode();
+		if (mode == COMPRESS_NONE) {
+			p_region->clear_compressed_color_map();
+		} else if (!_terrain->get_keep_uncompressed_color() && p_region->is_color_compressed()) {
+			p_region->clear_color_map();
+		}
+	}
+	// The layered texture was created with mipmapped color layers; a layer update must match
+	Ref<Image> color = p_region->get_active_color_map();
+	if (color.is_valid() && !color->is_empty() && !color->is_compressed() && !color->has_mipmaps()) {
+		color->generate_mipmaps();
+	}
+}
+
+void Terrain3DData::_stream_upload_layer(const Terrain3DRegion *p_region, const int p_layer) {
+	if (!p_region) {
+		return;
+	}
+	_generated_height_maps.update(p_region->get_height_map(), p_layer);
+	_generated_control_maps.update(p_region->get_control_map(), p_layer);
+	Ref<Image> color = p_region->get_active_color_map();
+	if (color.is_valid() && !color->is_empty()) {
+		_generated_color_maps.update(color, p_layer);
+	}
+}
+
+void Terrain3DData::_stream_rebuild_all_layers() {
+	for (int i = 0; i < _region_locations.size(); i++) {
+		_stream_upload_layer(get_region_ptr(Vector2i(_region_locations[i])), i);
+	}
+}
+
+Error Terrain3DData::enable_streaming(const int p_capacity) {
+	IS_INIT_MESG("Data not initialized", ERR_UNCONFIGURED);
+	if (p_capacity <= 0 || p_capacity > REGION_MAP_SIZE * REGION_MAP_SIZE) {
+		LOG(ERROR, "Streaming capacity must be 1 to ", REGION_MAP_SIZE * REGION_MAP_SIZE, ", got ", p_capacity);
+		return ERR_INVALID_PARAMETER;
+	}
+	if (_streaming) {
+		LOG(WARN, "Streaming already enabled with capacity ", _stream_capacity);
+		return p_capacity == _stream_capacity ? OK : ERR_ALREADY_IN_USE;
+	}
+	// Normalize the legacy state first so layer order == _region_locations order
+	update_maps(TYPE_MAX, true, false);
+	if (p_capacity < _region_locations.size()) {
+		LOG(ERROR, "Streaming capacity ", p_capacity, " is lower than the active region count ", _region_locations.size());
+		return ERR_INVALID_PARAMETER;
+	}
+	if (_region_size <= 0) {
+		LOG(ERROR, "Region size not set");
+		return ERR_UNCONFIGURED;
+	}
+
+	// A blank region gives the exact formats (incl. color compression) of every map type
+	Ref<Terrain3DRegion> blank;
+	blank.instantiate();
+	blank->set_region_size(_region_size);
+	blank->set_vertex_spacing(_vertex_spacing);
+	blank->sanitize_maps();
+	_stream_prepare_region(blank);
+	// Drop regions that are not active (deleted but still referenced) so _regions == active set
+	Dictionary active;
+	for (const Vector2i &loc : _region_locations) {
+		active[loc] = _regions.get(loc, Ref<Terrain3DRegion>());
+	}
+	_regions = active;
+
+	TypedArray<Image> h_layers, c_layers, col_layers;
+	_height_maps.clear();
+	_control_maps.clear();
+	_color_maps.clear();
+	for (int i = 0; i < p_capacity; i++) {
+		const Terrain3DRegion *region = i < _region_locations.size() ? get_region_ptr(Vector2i(_region_locations[i])) : nullptr;
+		if (region) {
+			Terrain3DRegion *mut = const_cast<Terrain3DRegion *>(region);
+			_stream_prepare_region(Ref<Terrain3DRegion>(mut));
+			h_layers.push_back(region->get_height_map());
+			c_layers.push_back(region->get_control_map());
+			col_layers.push_back(region->get_active_color_map());
+			_height_maps.push_back(region->get_height_map());
+			_control_maps.push_back(region->get_control_map());
+			_color_maps.push_back(region->get_active_color_map());
+		} else {
+			h_layers.push_back(blank->get_height_map());
+			c_layers.push_back(blank->get_control_map());
+			col_layers.push_back(blank->get_active_color_map());
+		}
+	}
+	_generated_height_maps.clear();
+	_generated_control_maps.clear();
+	_generated_color_maps.clear();
+	_generated_height_maps.create(h_layers);
+	_generated_control_maps.create(c_layers);
+	_generated_color_maps.create(col_layers);
+	_streaming = true;
+	_stream_capacity = p_capacity;
+	_stream_changed = true;
+	LOG(INFO, "Streaming enabled. Capacity: ", p_capacity, " layers, active regions: ", _region_locations.size());
+	stream_commit();
+	return OK;
+}
+
+void Terrain3DData::disable_streaming() {
+	if (!_streaming) {
+		return;
+	}
+	LOG(INFO, "Disabling streaming mode");
+	_streaming = false;
+	_stream_capacity = 0;
+	_stream_inflight.clear();
+	_region_map_dirty = true;
+	update_maps(TYPE_MAX, true, false); // rebuild compact arrays
+}
+
+Error Terrain3DData::stream_add_region(const Ref<Terrain3DRegion> &p_region, const bool p_commit) {
+	if (!_streaming) {
+		LOG(ERROR, "Streaming mode not enabled. Call enable_streaming first");
+		return ERR_UNCONFIGURED;
+	}
+	if (p_region.is_null()) {
+		LOG(ERROR, "Provided region is null");
+		return ERR_INVALID_PARAMETER;
+	}
+	if (p_region->get_region_size() != _region_size) {
+		LOG(ERROR, "Region size ", p_region->get_region_size(), " doesn't match terrain region size ", _region_size);
+		return ERR_INVALID_PARAMETER;
+	}
+	Vector2i loc = p_region->get_location();
+	int map_index = get_region_map_index(loc);
+	if (map_index < 0) {
+		LOG(ERROR, "Location ", loc, " is outside the 32x32 window. Valid: ", -REGION_MAP_SIZE / 2, " to ", REGION_MAP_SIZE / 2 - 1,
+				". Use stream_shift to move the window");
+		return ERR_PARAMETER_RANGE_ERROR;
+	}
+	int layer = _region_locations.find(loc);
+	if (layer < 0) {
+		if (_region_locations.size() >= _stream_capacity) {
+			LOG(ERROR, "Streaming capacity of ", _stream_capacity, " regions reached");
+			return ERR_OUT_OF_MEMORY;
+		}
+		layer = _region_locations.size();
+		_region_locations.push_back(loc);
+		_height_maps.push_back(Ref<Image>());
+		_control_maps.push_back(Ref<Image>());
+		_color_maps.push_back(Ref<Image>());
+	}
+	_stream_prepare_region(p_region);
+	p_region->set_deleted(false);
+	_regions[loc] = p_region;
+	_height_maps[layer] = p_region->get_height_map();
+	_control_maps[layer] = p_region->get_control_map();
+	_color_maps[layer] = p_region->get_active_color_map();
+	_region_map[map_index] = layer + 1;
+	_stream_upload_layer(p_region.ptr(), layer);
+	_stream_changed = true;
+	_stream_dirty_locs.push_back(loc);
+	if (p_commit) {
+		stream_commit();
+	}
+	return OK;
+}
+
+// Saves a modified region before it is dropped, so streaming never loses edits
+void Terrain3DData::_stream_unload_if_modified(const Vector2i &p_region_loc, const String &p_dir) {
+	Terrain3DRegion *region = get_region_ptr(p_region_loc);
+	if (!region || !region->is_modified() || p_dir.is_empty()) {
+		return;
+	}
+	String path = p_dir + String("/") + Util::location_to_filename(p_region_loc + _stream_origin);
+	Error err = region->save(path, _terrain->get_save_16_bit(), _terrain->get_color_compress_mode());
+	if (err != OK && err != ERR_SKIP) {
+		LOG(ERROR, "Could not save region ", p_region_loc, " before unloading: ", path, ", error: ", int(err));
+	}
+}
+
+void Terrain3DData::stream_remove_region(const Vector2i &p_region_loc, const bool p_commit, const bool p_save) {
+	if (!_streaming) {
+		LOG(ERROR, "Streaming mode not enabled");
+		return;
+	}
+	int layer = _region_locations.find(p_region_loc);
+	if (layer < 0) {
+		LOG(ERROR, "No active region at ", p_region_loc);
+		return;
+	}
+	if (p_save) {
+		String dir = !_stream_dir.is_empty() ? _stream_dir : _terrain->get_data_directory();
+		_stream_unload_if_modified(p_region_loc, dir);
+	}
+	Ref<Terrain3DRegion> removed = get_region(p_region_loc);
+	int last = _region_locations.size() - 1;
+	int32_t *map_ptr = _region_map.ptrw();
+	map_ptr[get_region_map_index(p_region_loc)] = 0;
+	if (layer != last) {
+		// Move the last active region into the freed layer
+		Vector2i moved_loc = Vector2i(_region_locations[last]);
+		_region_locations[layer] = moved_loc;
+		_height_maps[layer] = _height_maps[last];
+		_control_maps[layer] = _control_maps[last];
+		_color_maps[layer] = _color_maps[last];
+		map_ptr[get_region_map_index(moved_loc)] = layer + 1;
+		_stream_upload_layer(get_region_ptr(moved_loc), layer);
+	}
+	_region_locations.remove_at(last);
+	_height_maps.remove_at(last);
+	_control_maps.remove_at(last);
+	_color_maps.remove_at(last);
+	if (removed.is_valid()) {
+		removed->set_deleted(true);
+	}
+	_regions.erase(p_region_loc);
+	_stream_changed = true;
+	_stream_dirty_locs.push_back(p_region_loc);
+	if (p_commit) {
+		stream_commit();
+	}
+}
+
+// Floating origin: re-bases region locations by -offset (in regions). The caller moves its own nodes by
+// +offset * region_size * vertex_spacing along x/z in the same frame, so the world looks unchanged.
+Error Terrain3DData::stream_shift(const Vector2i &p_offset, const bool p_commit, const bool p_unload_outside) {
+	if (!_streaming) {
+		LOG(ERROR, "Streaming mode not enabled");
+		return ERR_UNCONFIGURED;
+	}
+	if (p_offset == V2I_ZERO) {
+		return OK;
+	}
+	// Regions that would leave the window
+	TypedArray<Vector2i> outside;
+	for (const Vector2i &loc : _region_locations) {
+		if (get_region_map_index(loc - p_offset) < 0) {
+			outside.push_back(loc);
+		}
+	}
+	if (!outside.is_empty()) {
+		if (!p_unload_outside) {
+			LOG(ERROR, "Shift ", p_offset, " would move ", outside.size(), " regions outside the window. Nothing changed");
+			return ERR_PARAMETER_RANGE_ERROR;
+		}
+		for (const Vector2i &loc : outside) {
+			stream_remove_region(loc, false, true);
+		}
+	}
+	_region_map.fill(0);
+	int32_t *map_ptr = _region_map.ptrw();
+	Dictionary shifted;
+	for (int i = 0; i < _region_locations.size(); i++) {
+		Vector2i old_loc = Vector2i(_region_locations[i]);
+		Vector2i new_loc = old_loc - p_offset;
+		Ref<Terrain3DRegion> region = _regions.get(old_loc, Ref<Terrain3DRegion>());
+		if (region.is_valid()) {
+			// Re-basing the window is not an edit: keep the modified flag so unloading doesn't rewrite files
+			const bool was_modified = region->is_modified();
+			region->set_location(new_loc);
+			region->set_modified(was_modified);
+			shifted[new_loc] = region;
+		}
+		_region_locations[i] = new_loc;
+		map_ptr[get_region_map_index(new_loc)] = i + 1;
+	}
+	_regions = shifted;
+	_stream_origin += p_offset;
+	_stream_inflight.clear(); // targets are relative to the old origin; requests are re-issued by stream_update
+	_stream_changed = true;
+	_stream_shifted = true;
+	if (p_commit) {
+		stream_commit();
+	}
+	return OK;
+}
+
+void Terrain3DData::stream_commit() {
+	if (!_streaming || !_stream_changed) {
+		return;
+	}
+	_stream_changed = false;
+	calc_height_range();
+	emit_signal("height_maps_changed");
+	emit_signal("control_maps_changed");
+	emit_signal("color_maps_changed");
+	emit_signal("maps_changed"); // Material uniforms + terrain snap
+
+	// Collision: only rebuild the shapes if a changed region overlaps the area around the collision target
+	Terrain3DCollision *collision = _terrain->get_collision();
+	if (collision && collision->is_enabled()) {
+		bool needs_update = _stream_shifted || !collision->is_dynamic_mode();
+		if (!needs_update) {
+			const real_t spacing = _terrain->get_vertex_spacing();
+			const Vector3 target = _terrain->get_collision_target_position();
+			const real_t reach = real_t(collision->get_radius() + collision->get_shape_size()) * spacing;
+			const real_t region_world = real_t(_region_size) * spacing;
+			for (const Vector2i &loc : _stream_dirty_locs) {
+				const real_t x0 = real_t(loc.x) * region_world, z0 = real_t(loc.y) * region_world;
+				const real_t dx = Math::max(Math::max(x0 - target.x, target.x - (x0 + region_world)), real_t(0));
+				const real_t dz = Math::max(Math::max(z0 - target.z, target.z - (z0 + region_world)), real_t(0));
+				if (dx * dx + dz * dz <= reach * reach) {
+					needs_update = true;
+					break;
+				}
+			}
+		}
+		if (needs_update) {
+			if (collision->is_dynamic_mode()) {
+				collision->update(V2I_MAX, true);
+			} else {
+				collision->build(); // Full mode shapes are indexed by layer
+			}
+		}
+	}
+	if (_stream_shifted) {
+		_terrain->get_instancer()->update_mmis(-1, V2I_MAX, true);
+	} else {
+		for (const Vector2i &loc : _stream_dirty_locs) {
+			_terrain->get_instancer()->update_mmis(-1, loc, true);
+		}
+	}
+	_stream_shifted = false;
+	_stream_dirty_locs.clear();
+}
+
+Vector2i Terrain3DData::stream_get_recenter_offset(const Vector3 &p_local_position, const int p_threshold) const {
+	Vector2i focus = get_region_location(p_local_position);
+	if (Math::max(Math::abs(focus.x), Math::abs(focus.y)) > p_threshold) {
+		return focus;
+	}
+	return V2I_ZERO;
+}
+
+// Records which region files exist (by global location) so stream_update knows what it can load
+int Terrain3DData::stream_scan_directory(const String &p_dir) {
+	_stream_dir = p_dir;
+	_stream_available.clear();
+	PackedStringArray files = Util::get_files(p_dir, "terrain3d*.res");
+	for (const String &fname : files) {
+		Vector2i loc = Util::filename_to_location(fname);
+		if (loc.x != INT32_MAX) {
+			_stream_available[loc] = p_dir + String("/") + fname;
+		}
+	}
+	LOG(INFO, "Streaming: found ", _stream_available.size(), " region files in ", p_dir);
+	return _stream_available.size();
+}
+
+// Budgeted, asynchronous streaming around a focus. Call once per frame (or less).
+//  - requests threaded loads (disk + decode on worker threads) for the nearest missing regions
+//  - uploads at most p_max_uploads finished regions to the GPU
+//  - unloads (saving if modified) regions beyond p_unload_radius (should be > p_load_radius for hysteresis)
+// Returns {loaded, unloaded, requested, inflight, active, pending}
+Dictionary Terrain3DData::stream_update(const Vector3 &p_local_position, const int p_load_radius, const int p_unload_radius,
+		const int p_max_uploads, const int p_max_inflight) {
+	Dictionary stats;
+	stats["loaded"] = 0;
+	stats["unloaded"] = 0;
+	stats["requested"] = 0;
+	if (!_streaming) {
+		stats["error"] = "streaming not enabled";
+		return stats;
+	}
+	uint64_t t0 = Time::get_singleton()->get_ticks_usec();
+	Vector2i focus = get_region_location(p_local_position);
+	int loaded = 0, unloaded = 0, requested = 0;
+
+	// 1. Collect finished threaded loads
+	Array keys = _stream_inflight.keys();
+	for (const Vector2i &gloc : keys) {
+		String path = _stream_inflight[gloc];
+		ResourceLoader::ThreadLoadStatus st = RLDR->load_threaded_get_status(path);
+		if (st == ResourceLoader::THREAD_LOAD_IN_PROGRESS) {
+			continue;
+		}
+		if (st != ResourceLoader::THREAD_LOAD_LOADED) {
+			LOG(ERROR, "Streaming load failed: ", path);
+			_stream_inflight.erase(gloc);
+			_stream_available.erase(gloc);
+			continue;
+		}
+		if (loaded >= p_max_uploads) {
+			continue; // upload next call
+		}
+		Ref<Terrain3DRegion> region = RLDR->load_threaded_get(path);
+		_stream_inflight.erase(gloc);
+		Vector2i loc = gloc - _stream_origin;
+		if (region.is_null() || region->get_region_size() != _region_size || get_region_map_index(loc) < 0) {
+			continue;
+		}
+		if (Math::max(Math::abs(loc.x - focus.x), Math::abs(loc.y - focus.y)) > p_unload_radius) {
+			continue; // moved away while loading
+		}
+		region->take_over_path(path);
+		region->set_edited(false);
+		region->set_modified(false);
+		region->set_location(loc);
+		region->set_version(CURRENT_DATA_VERSION);
+		if (stream_add_region(region, false) == OK) {
+			// Sanitizing maps missing on disk (e.g. height-only files) is not a user edit: don't re-save on unload
+			region->set_modified(false);
+			region->set_edited(false);
+			loaded++;
+		}
+	}
+
+	// 2. Request the nearest missing regions
+	int slots = p_max_inflight - _stream_inflight.size();
+	if (slots > 0 && !_stream_available.is_empty()) {
+		std::vector<std::pair<int, Vector2i>> wanted;
+		for (int dz = -p_load_radius; dz <= p_load_radius; dz++) {
+			for (int dx = -p_load_radius; dx <= p_load_radius; dx++) {
+				Vector2i loc = focus + Vector2i(dx, dz);
+				Vector2i gloc = loc + _stream_origin;
+				if (get_region_map_index(loc) < 0 || has_region(loc) || _stream_inflight.has(gloc) || !_stream_available.has(gloc)) {
+					continue;
+				}
+				wanted.push_back({ dx * dx + dz * dz, gloc });
+			}
+		}
+		std::sort(wanted.begin(), wanted.end(), [](const std::pair<int, Vector2i> &a, const std::pair<int, Vector2i> &b) { return a.first < b.first; });
+		for (size_t i = 0; i < wanted.size() && int(i) < slots; i++) {
+			String path = _stream_available[wanted[i].second];
+			if (RLDR->load_threaded_request(path, "Terrain3DRegion", false, ResourceLoader::CACHE_MODE_IGNORE) == OK) {
+				_stream_inflight[wanted[i].second] = path;
+				requested++;
+			}
+		}
+	}
+
+	// 3. Unload far regions (budgeted: each is up to one layer upload)
+	TypedArray<Vector2i> far;
+	for (const Vector2i &loc : _region_locations) {
+		if (Math::max(Math::abs(loc.x - focus.x), Math::abs(loc.y - focus.y)) > p_unload_radius) {
+			far.push_back(loc);
+		}
+	}
+	for (const Vector2i &loc : far) {
+		if (unloaded >= Math::max(p_max_uploads, 1)) {
+			break;
+		}
+		stream_remove_region(loc, false, true);
+		unloaded++;
+	}
+
+	stream_commit();
+	stats["loaded"] = loaded;
+	stats["unloaded"] = unloaded;
+	stats["requested"] = requested;
+	stats["inflight"] = _stream_inflight.size();
+	stats["active"] = _region_locations.size();
+	stats["pending"] = int(far.size()) - unloaded;
+	stats["usec"] = int64_t(Time::get_singleton()->get_ticks_usec() - t0);
+	_stream_stats = stats;
+	return stats;
+}
+
+// Saves every modified active region (global file names), without unloading
+void Terrain3DData::stream_save_modified(const String &p_dir) {
+	String dir = !p_dir.is_empty() ? p_dir : (!_stream_dir.is_empty() ? _stream_dir : _terrain->get_data_directory());
+	for (const Vector2i &loc : _region_locations) {
+		_stream_unload_if_modified(loc, dir);
+		Terrain3DRegion *region = get_region_ptr(loc);
+		if (region && !dir.is_empty()) {
+			region->set_modified(false);
+		}
+	}
+}
+
 void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regions, const bool p_generate_mipmaps) {
 	// Generate region color mipmaps if requested
 	if (p_generate_mipmaps && (p_map_type == TYPE_COLOR || p_map_type == TYPE_MAX)) {
@@ -522,6 +1039,24 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 				}
 			}
 		}
+	}
+
+	// Streaming mode keeps fixed layers: never rebuild the arrays, only re-upload layers
+	if (_streaming) {
+		bool uploaded = false;
+		for (int i = 0; i < _region_locations.size(); i++) {
+			const Terrain3DRegion *region = get_region_ptr(Vector2i(_region_locations[i]));
+			if (region && (p_all_regions || region->is_edited())) {
+				_stream_upload_layer(region, i);
+				uploaded = true;
+			}
+		}
+		if (uploaded) {
+			emit_signal("height_maps_changed");
+			emit_signal("control_maps_changed");
+			emit_signal("color_maps_changed");
+		}
+		return;
 	}
 
 	// Mark texture arrays dirty for rebuilding
@@ -1397,6 +1932,23 @@ void Terrain3DData::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_regions_all"), &Terrain3DData::get_regions_all);
 	ClassDB::bind_method(D_METHOD("get_region_map"), &Terrain3DData::get_region_map);
 	ClassDB::bind_static_method("Terrain3DData", D_METHOD("get_region_map_index", "region_location"), &Terrain3DData::get_region_map_index);
+
+	ClassDB::bind_method(D_METHOD("enable_streaming", "capacity"), &Terrain3DData::enable_streaming);
+	ClassDB::bind_method(D_METHOD("disable_streaming"), &Terrain3DData::disable_streaming);
+	ClassDB::bind_method(D_METHOD("is_streaming"), &Terrain3DData::is_streaming);
+	ClassDB::bind_method(D_METHOD("get_stream_capacity"), &Terrain3DData::get_stream_capacity);
+	ClassDB::bind_method(D_METHOD("get_stream_origin"), &Terrain3DData::get_stream_origin);
+	ClassDB::bind_method(D_METHOD("stream_local_to_global", "region_location"), &Terrain3DData::stream_local_to_global);
+	ClassDB::bind_method(D_METHOD("stream_global_to_local", "region_location"), &Terrain3DData::stream_global_to_local);
+	ClassDB::bind_method(D_METHOD("stream_add_region", "region", "commit"), &Terrain3DData::stream_add_region, DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("stream_remove_region", "region_location", "commit", "save"), &Terrain3DData::stream_remove_region, DEFVAL(true), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("stream_shift", "offset", "commit", "unload_outside"), &Terrain3DData::stream_shift, DEFVAL(true), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("stream_commit"), &Terrain3DData::stream_commit);
+	ClassDB::bind_method(D_METHOD("stream_get_recenter_offset", "local_position", "threshold"), &Terrain3DData::stream_get_recenter_offset, DEFVAL(4));
+	ClassDB::bind_method(D_METHOD("stream_scan_directory", "directory"), &Terrain3DData::stream_scan_directory);
+	ClassDB::bind_method(D_METHOD("stream_update", "local_position", "load_radius", "unload_radius", "max_uploads", "max_inflight"), &Terrain3DData::stream_update, DEFVAL(2), DEFVAL(4));
+	ClassDB::bind_method(D_METHOD("stream_get_stats"), &Terrain3DData::stream_get_stats);
+	ClassDB::bind_method(D_METHOD("stream_save_modified", "directory"), &Terrain3DData::stream_save_modified, DEFVAL(""));
 
 	ClassDB::bind_method(D_METHOD("do_for_regions", "area", "callback"), &Terrain3DData::do_for_regions);
 	ClassDB::bind_method(D_METHOD("change_region_size", "region_size"), &Terrain3DData::change_region_size);

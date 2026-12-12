@@ -419,6 +419,125 @@
 				Marks the specified region as deleted. This deactivates it so it won't render it on screen once maps are updated, unless marked not deleted. The file will be deleted from disk upon saving.
 			</description>
 		</method>
+		<method name="disable_streaming">
+			<return type="void" />
+			<description>
+				Leaves streaming mode and rebuilds the compact texture arrays from the active regions.
+			</description>
+		</method>
+		<method name="enable_streaming">
+			<return type="int" />
+			<param index="0" name="capacity" type="int" />
+			<description>
+				Enables streaming mode, intended for open worlds. The height, control and color texture arrays are allocated once with [param capacity] layers (1 to 1024, at least the number of active regions). Afterwards regions are added and removed by uploading single layers instead of rebuilding the arrays, which removes the multi-second stalls of [method add_region] / [method remove_region] with many regions.
+				Region locations become relative to a movable 32x32 window. [method get_stream_origin] is the window's offset in the infinite world grid, so a world can be unbounded: use [method stream_shift] (floating origin) to re-center. VRAM is reserved for all [param capacity] layers up front.
+				While enabled, [method add_region] and [method remove_region] are redirected to [method stream_add_region] / [method stream_remove_region], and [method update_maps] only re-uploads layers.
+			</description>
+		</method>
+		<method name="get_stream_capacity">
+			<return type="int" />
+			<description>
+				Returns the number of texture layers allocated by [method enable_streaming], or 0.
+			</description>
+		</method>
+		<method name="get_stream_origin">
+			<return type="Vector2i" />
+			<description>
+				Returns the offset, in regions, of the 32x32 window within the infinite world grid. Global location = local location + this value. Region files are named with the global location.
+			</description>
+		</method>
+		<method name="is_streaming">
+			<return type="bool" />
+			<description>
+				Returns true if streaming mode is enabled.
+			</description>
+		</method>
+		<method name="stream_add_region">
+			<return type="int" />
+			<param index="0" name="region" type="Terrain3DRegion" />
+			<param index="1" name="commit" type="bool" default="true" />
+			<description>
+				Streaming mode: adds or replaces a region at its (window-local) location by uploading one layer. Returns an [enum Error]: [constant ERR_OUT_OF_MEMORY] when the capacity is full, [constant ERR_PARAMETER_RANGE_ERROR] when the location is outside the window.
+				Set [param commit] to false when adding a batch and call [method stream_commit] once.
+			</description>
+		</method>
+		<method name="stream_commit">
+			<return type="void" />
+			<description>
+				Streaming mode: emits the map signals, updates the material, the collision (only when a changed region is near the collision target, or after a shift) and the instancer, once for a batch of changes.
+			</description>
+		</method>
+		<method name="stream_get_recenter_offset">
+			<return type="Vector2i" />
+			<param index="0" name="local_position" type="Vector3" />
+			<param index="1" name="threshold" type="int" default="4" />
+			<description>
+				Returns the shift (in regions) to pass to [method stream_shift] when [param local_position] is more than [param threshold] regions from the window center, else (0, 0). Keep [param threshold] plus your load radius at 15 or less so loaded regions always fit the window.
+			</description>
+		</method>
+		<method name="stream_get_stats">
+			<return type="Dictionary" />
+			<description>
+				Returns the statistics of the last [method stream_update].
+			</description>
+		</method>
+		<method name="stream_global_to_local">
+			<return type="Vector2i" />
+			<param index="0" name="region_location" type="Vector2i" />
+			<description>
+				Converts a global region location to a window-local one.
+			</description>
+		</method>
+		<method name="stream_local_to_global">
+			<return type="Vector2i" />
+			<param index="0" name="region_location" type="Vector2i" />
+			<description>
+				Converts a window-local region location to a global one (the one used in file names).
+			</description>
+		</method>
+		<method name="stream_remove_region">
+			<return type="void" />
+			<param index="0" name="region_location" type="Vector2i" />
+			<param index="1" name="commit" type="bool" default="true" />
+			<param index="2" name="save" type="bool" default="true" />
+			<description>
+				Streaming mode: removes the region at the window-local location. The last active region is moved into the freed layer (one layer upload). If [param save] is true and the region is modified it is saved to the stream directory first (file named by its global location), so edits are never lost.
+			</description>
+		</method>
+		<method name="stream_save_modified">
+			<return type="void" />
+			<param index="0" name="directory" type="String" default="&quot;&quot;" />
+			<description>
+				Saves every modified active region, using global location file names, without unloading. Uses the scanned stream directory or [member Terrain3D.data_directory] when [param directory] is empty.
+			</description>
+		</method>
+		<method name="stream_scan_directory">
+			<return type="int" />
+			<param index="0" name="directory" type="String" />
+			<description>
+				Records which region files exist in [param directory] (by global location) for [method stream_update]. Returns the number of files found.
+			</description>
+		</method>
+		<method name="stream_shift">
+			<return type="int" />
+			<param index="0" name="offset" type="Vector2i" />
+			<param index="1" name="commit" type="bool" default="true" />
+			<param index="2" name="unload_outside" type="bool" default="true" />
+			<description>
+				Streaming mode, floating origin: re-bases every region location by -[param offset] regions, rewriting only the 32x32 region map (no texture upload). Move your own nodes by -[param offset] * region_size * vertex_spacing on x/z in the same frame so the world looks unchanged. Regions that would leave the window are unloaded (saved if modified) when [param unload_outside] is true, otherwise the call fails and changes nothing.
+			</description>
+		</method>
+		<method name="stream_update">
+			<return type="Dictionary" />
+			<param index="0" name="local_position" type="Vector3" />
+			<param index="1" name="load_radius" type="int" />
+			<param index="2" name="unload_radius" type="int" />
+			<param index="3" name="max_uploads" type="int" default="2" />
+			<param index="4" name="max_inflight" type="int" default="4" />
+			<description>
+				Streaming mode: budgeted, asynchronous streaming around [param local_position]. Requests threaded loads (disk read and decode on worker threads) of the nearest missing regions found by [method stream_scan_directory] within [param load_radius] regions, uploads at most [param max_uploads] finished regions to the GPU per call, and unloads regions beyond [param unload_radius] (saving the modified ones). Call it once per frame. Returns {loaded, unloaded, requested, inflight, active, pending, usec}.
+			</description>
+		</method>
 		<method name="remove_regionl">
 			<return type="void" />
 			<param index="0" name="region_location" type="Vector2i" />

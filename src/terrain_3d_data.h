@@ -78,6 +78,24 @@ private:
 	GeneratedTexture _generated_control_maps;
 	GeneratedTexture _generated_color_maps;
 
+	// Streaming mode (fixed-capacity texture arrays; see enable_streaming). Region locations are then relative to
+	// a movable 32x32 window whose offset in the infinite world grid is _stream_origin.
+	bool _streaming = false;
+	int _stream_capacity = 0;
+	Vector2i _stream_origin = V2I_ZERO;
+	bool _stream_changed = false; // Layers or region map changed since the last stream_commit
+	bool _stream_shifted = false; // Origin shifted since the last stream_commit
+	TypedArray<Vector2i> _stream_dirty_locs; // Locations added/removed since the last commit (for the instancer)
+	String _stream_dir;
+	Dictionary _stream_available; // Dict[global_location:Vector2i] -> file path, from stream_scan_directory
+	Dictionary _stream_inflight; // Dict[global_location:Vector2i] -> file path, threaded loads in flight
+	Dictionary _stream_stats; // Last stream_update results
+
+	void _stream_upload_layer(const Terrain3DRegion *p_region, const int p_layer);
+	void _stream_prepare_region(const Ref<Terrain3DRegion> &p_region);
+	void _stream_rebuild_all_layers(); // Re-upload every active layer
+	void _stream_unload_if_modified(const Vector2i &p_region_loc, const String &p_dir);
+
 	// Functions
 	void _clear();
 	void _copy_paste_dfr(const Terrain3DRegion *p_src_region, const Rect2i &p_src_rect, const Rect2i &p_dst_rect, const Terrain3DRegion *p_dst_region);
@@ -127,6 +145,25 @@ public:
 	void remove_regionp(const Vector3 &p_global_position, const bool p_update = true);
 	void remove_regionl(const Vector2i &p_region_loc, const bool p_update = true);
 	void remove_region(const Ref<Terrain3DRegion> &p_region, const bool p_update = true);
+
+	// Streaming. See doc/doc_classes/Terrain3DData.xml
+	Error enable_streaming(const int p_capacity);
+	void disable_streaming();
+	bool is_streaming() const { return _streaming; }
+	int get_stream_capacity() const { return _stream_capacity; }
+	Vector2i get_stream_origin() const { return _stream_origin; }
+	Vector2i stream_local_to_global(const Vector2i &p_loc) const { return p_loc + _stream_origin; }
+	Vector2i stream_global_to_local(const Vector2i &p_loc) const { return p_loc - _stream_origin; }
+	Error stream_add_region(const Ref<Terrain3DRegion> &p_region, const bool p_commit = true);
+	void stream_remove_region(const Vector2i &p_region_loc, const bool p_commit = true, const bool p_save = true);
+	Error stream_shift(const Vector2i &p_offset, const bool p_commit = true, const bool p_unload_outside = true);
+	void stream_commit();
+	Vector2i stream_get_recenter_offset(const Vector3 &p_local_position, const int p_threshold = 4) const;
+	int stream_scan_directory(const String &p_dir);
+	Dictionary stream_update(const Vector3 &p_local_position, const int p_load_radius, const int p_unload_radius,
+			const int p_max_uploads = 2, const int p_max_inflight = 4);
+	Dictionary stream_get_stats() const { return _stream_stats; }
+	void stream_save_modified(const String &p_dir = "");
 
 	// File I/O
 	void save_directory(const String &p_dir);
