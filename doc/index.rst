@@ -99,6 +99,7 @@ See the team in :doc:`docs/authors` and displayed on `github contributors <https
    docs/double_precision
    docs/navigation
    docs/occlusion_culling
+   docs/open_world_streaming
    docs/programming_languages
 
 .. toctree::
